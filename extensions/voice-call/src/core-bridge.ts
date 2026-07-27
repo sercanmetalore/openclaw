@@ -1,14 +1,11 @@
-import type { OpenClawPluginApi } from "openclaw/plugin-sdk/voice-call";
-import type { VoiceCallTtsConfig } from "./config.js";
+// Voice Call plugin module implements core bridge behavior.
+import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
+import type { OpenClawPluginApi } from "../api.js";
 
-export type CoreConfig = {
-  session?: {
-    store?: string;
-  };
-  messages?: {
-    tts?: VoiceCallTtsConfig;
-  };
-  [key: string]: unknown;
-};
+// Narrow core runtime/config contracts consumed by the voice-call plugin.
 
+/** Core config subset read by voice-call helpers. */
+export type CoreConfig = OpenClawConfig;
+
+/** Agent runtime API subset exposed through the plugin SDK. */
 export type CoreAgentDeps = OpenClawPluginApi["runtime"]["agent"];

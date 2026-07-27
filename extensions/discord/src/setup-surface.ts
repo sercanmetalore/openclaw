@@ -1,44 +1,40 @@
+// Discord plugin module implements setup surface behavior.
+import { resolveBasicAllowFromEntries } from "openclaw/plugin-sdk/allow-from";
 import {
-  formatDocsLink,
+  createSetupTranslator,
+  type ChannelSetupWizard,
   type OpenClawConfig,
-  promptLegacyChannelAllowFrom,
-  resolveSetupAccountId,
   type WizardPrompter,
-} from "openclaw/plugin-sdk/setup";
-import { type ChannelSetupWizard } from "openclaw/plugin-sdk/setup";
-import { resolveDefaultDiscordAccountId, resolveDiscordAccount } from "./accounts.js";
-import { normalizeDiscordSlug } from "./monitor/allow-list.js";
-import {
-  resolveDiscordChannelAllowlist,
-  type DiscordChannelResolution,
-} from "./resolve-channels.js";
+} from "openclaw/plugin-sdk/setup-runtime";
+import { formatDocsLink } from "openclaw/plugin-sdk/setup-tools";
+import { resolveDiscordAccountAllowFrom } from "./accounts.js";
+import { resolveDiscordChannelAllowlist } from "./resolve-channels.js";
 import { resolveDiscordUserAllowlist } from "./resolve-users.js";
 import {
-  createDiscordSetupWizardBase,
-  DISCORD_TOKEN_HELP_LINES,
-  parseDiscordAllowFromId,
-  setDiscordGuildChannelAllowlist,
-} from "./setup-core.js";
+  resolveDefaultDiscordSetupAccountId,
+  resolveDiscordSetupAccountConfig,
+} from "./setup-account-state.js";
+import { createDiscordSetupWizardBase, parseDiscordAllowFromId } from "./setup-core.js";
+import {
+  patchChannelConfigForAccount,
+  promptResolvedAllowFrom,
+  resolveEntriesWithOptionalToken,
+  resolveSetupAccountId,
+  splitSetupEntries,
+} from "./setup-runtime-helpers.js";
+import { resolveDiscordToken } from "./token.js";
+
+const t = createSetupTranslator();
 
 const channel = "discord" as const;
 
 async function resolveDiscordAllowFromEntries(params: { token?: string; entries: string[] }) {
-  if (!params.token?.trim()) {
-    return params.entries.map((input) => ({
-      input,
-      resolved: false,
-      id: null,
-    }));
-  }
-  const resolved = await resolveDiscordUserAllowlist({
+  return await resolveBasicAllowFromEntries({
     token: params.token,
     entries: params.entries,
+    resolveEntries: async ({ token, entries }) =>
+      await resolveDiscordUserAllowlist({ token, entries }),
   });
-  return resolved.map((entry) => ({
-    input: entry.input,
-    resolved: entry.resolved,
-    id: entry.id ?? null,
-  }));
 }
 
 async function promptDiscordAllowFrom(params: {
@@ -48,34 +44,55 @@ async function promptDiscordAllowFrom(params: {
 }): Promise<OpenClawConfig> {
   const accountId = resolveSetupAccountId({
     accountId: params.accountId,
-    defaultAccountId: resolveDefaultDiscordAccountId(params.cfg),
+    defaultAccountId: resolveDefaultDiscordSetupAccountId(params.cfg),
   });
-  const resolved = resolveDiscordAccount({ cfg: params.cfg, accountId });
-  return promptLegacyChannelAllowFrom({
-    cfg: params.cfg,
-    channel,
-    prompter: params.prompter,
-    existing: resolved.config.allowFrom ?? resolved.config.dm?.allowFrom ?? [],
-    token: resolved.token,
-    noteTitle: "Discord allowlist",
-    noteLines: [
-      "Allowlist Discord DMs by username (we resolve to user ids).",
-      "Examples:",
+  const account = resolveDiscordSetupAccountConfig({ cfg: params.cfg, accountId });
+  const noteTitle = t("wizard.discord.allowlistTitle");
+  await params.prompter.note(
+    [
+      t("wizard.discord.allowlistIntro"),
+      t("wizard.discord.examples"),
       "- 123456789012345678",
       "- @alice",
       "- alice#1234",
-      "Multiple entries: comma-separated.",
-      `Docs: ${formatDocsLink("/discord", "discord")}`,
-    ],
-    message: "Discord allowFrom (usernames or ids)",
+      t("wizard.discord.multipleEntries"),
+      t("wizard.channels.docs", { link: formatDocsLink("/discord", "discord") }),
+    ].join("\n"),
+    noteTitle,
+  );
+  const allowFrom = await promptResolvedAllowFrom({
+    prompter: params.prompter,
+    existing: resolveDiscordAccountAllowFrom({ cfg: params.cfg, accountId }) ?? [],
+    token: resolveDiscordToken(params.cfg, { accountId }).token,
+    message: t("wizard.discord.allowFromPrompt"),
     placeholder: "@alice, 123456789012345678",
+    label: noteTitle,
+    parseInputs: splitSetupEntries,
     parseId: parseDiscordAllowFromId,
-    invalidWithoutTokenNote: "Bot token missing; use numeric user ids (or mention form) only.",
-    resolveEntries: ({ token, entries }) =>
-      resolveDiscordUserAllowlist({
-        token,
-        entries,
-      }),
+    invalidWithoutTokenNote: t("wizard.discord.allowFromInvalidWithoutToken"),
+    resolveEntries: async ({ token, entries }) =>
+      (
+        await resolveDiscordUserAllowlist({
+          token,
+          entries,
+        })
+      ).map((entry) => ({
+        input: entry.input,
+        resolved: entry.resolved,
+        id: entry.id ?? null,
+      })),
+  });
+  return patchChannelConfigForAccount({
+    cfg: params.cfg,
+    channel,
+    accountId: account.accountId,
+    patch: {
+      allowFrom,
+      dm: {
+        ...account.config.dm,
+        enabled: typeof account.config.dm?.enabled === "boolean" ? account.config.dm.enabled : true,
+      },
+    },
   });
 }
 
@@ -85,18 +102,20 @@ async function resolveDiscordGroupAllowlist(params: {
   credentialValues: { token?: string };
   entries: string[];
 }) {
-  const token =
-    resolveDiscordAccount({ cfg: params.cfg, accountId: params.accountId }).token ||
-    (typeof params.credentialValues.token === "string" ? params.credentialValues.token : "");
-  if (!token || params.entries.length === 0) {
-    return params.entries.map((input) => ({
+  return await resolveEntriesWithOptionalToken({
+    token:
+      resolveDiscordToken(params.cfg, { accountId: params.accountId }).token ||
+      (typeof params.credentialValues.token === "string" ? params.credentialValues.token : ""),
+    entries: params.entries,
+    buildWithoutToken: (input) => ({
       input,
       resolved: false,
-    }));
-  }
-  return await resolveDiscordChannelAllowlist({
-    token,
-    entries: params.entries,
+    }),
+    resolveEntries: async ({ token, entries }) =>
+      await resolveDiscordChannelAllowlist({
+        token,
+        entries,
+      }),
   });
 }
 
@@ -105,7 +124,7 @@ export const discordSetupWizard: ChannelSetupWizard = createDiscordSetupWizardBa
   resolveAllowFromEntries: async ({ cfg, accountId, credentialValues, entries }) =>
     await resolveDiscordAllowFromEntries({
       token:
-        resolveDiscordAccount({ cfg, accountId }).token ||
+        resolveDiscordToken(cfg, { accountId }).token ||
         (typeof credentialValues.token === "string" ? credentialValues.token : ""),
       entries,
     }),

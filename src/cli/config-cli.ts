@@ -1,390 +1,364 @@
+// Config CLI command implementation for get/set/unset/patch/validate and secret refs.
 import type { Command } from "commander";
-import JSON5 from "json5";
-import { OLLAMA_DEFAULT_BASE_URL } from "../agents/ollama-defaults.js";
-import { readConfigFileSnapshot, writeConfigFile } from "../config/config.js";
+import { formatDocsLink } from "../../packages/terminal-core/src/links.js";
+import { theme } from "../../packages/terminal-core/src/theme.js";
+import { readConfigFileSnapshot, replaceConfigFile } from "../config/config.js";
 import { formatConfigIssueLines, normalizeConfigIssues } from "../config/issue-format.js";
-import { CONFIG_PATH } from "../config/paths.js";
-import { isBlockedObjectKey } from "../config/prototype-keys.js";
+import { attachConfigIssueDiagnostics } from "../config/issue-location.js";
+import { CONFIG_PATH, resolveConfigPath } from "../config/paths.js";
 import { redactConfigObject } from "../config/redact-snapshot.js";
-import { danger, info, success } from "../globals.js";
-import type { RuntimeEnv } from "../runtime.js";
-import { defaultRuntime } from "../runtime.js";
-import { formatDocsLink } from "../terminal/links.js";
-import { theme } from "../terminal/theme.js";
+import { readBestEffortRuntimeConfigSchema } from "../config/runtime-schema.js";
+import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { danger, info, success, warn } from "../globals.js";
+import {
+  ExitError,
+  type RuntimeEnv,
+  defaultRuntime,
+  writeRuntimeJson,
+  writeRuntimeStdout,
+} from "../runtime.js";
 import { shortenHomePath } from "../utils.js";
 import { formatCliCommand } from "./command-format.js";
+import {
+  buildConfigSetOperations,
+  buildUnsetOperation,
+  ConfigSetDryRunValidationError,
+  configPatchModeError,
+  modeError,
+  readConfigPatchOperations,
+  type ConfigPatchOptions,
+  type ConfigUnsetOptions,
+} from "./config-cli-input.js";
+import { normalizeConfigMutationModelRefs } from "./config-cli-model-normalization.js";
+import {
+  formatConfigUnsetMissingPathMessage,
+  getAtPath,
+  parseConfigSetPath,
+  unsetAtPath,
+} from "./config-cli-path.js";
+import {
+  assertConfigPathIsNotAutoManaged,
+  configApplyHintForOperations,
+  handleConfigMutationError,
+  runConfigOperations,
+} from "./config-cli-runner.js";
+import { formatInvalidConfigRepairHint, loadValidConfig } from "./config-cli-validation.js";
+import { checkTouchedTextModelRefs } from "./config-model-validation.js";
+import { isConfigMachineOutput, isConfigSetJsonParseOnly } from "./config-output-mode.js";
+import {
+  hasBatchMode,
+  hasProviderBuilderOptions,
+  hasRefBuilderOptions,
+  parseBatchSource,
+  type ConfigSetOptions,
+} from "./config-set-input.js";
+import { resolveConfigSetMode } from "./config-set-parser.js";
+import { setCommandJsonMode } from "./program/json-mode.js";
 
-type PathSegment = string;
-type ConfigSetParseOpts = {
-  strictJson?: boolean;
-};
+export { parseConfigSetPath } from "./config-cli-path.js";
 
-const OLLAMA_API_KEY_PATH: PathSegment[] = ["models", "providers", "ollama", "apiKey"];
-const OLLAMA_PROVIDER_PATH: PathSegment[] = ["models", "providers", "ollama"];
+const CONFIG_SET_DESCRIPTION = [
+  "Set config values by path (value mode, ref/provider builder mode, or batch JSON mode).",
+  "Examples:",
+  formatCliCommand("openclaw config set gateway.port 19001 --strict-json"),
+  formatCliCommand(
+    "openclaw config set channels.discord.token --ref-provider default --ref-source env --ref-id DISCORD_BOT_TOKEN",
+  ),
+  formatCliCommand(
+    "openclaw config set secrets.providers.vault --provider-source file --provider-path /etc/openclaw/secrets.json --provider-mode json",
+  ),
+  formatCliCommand("openclaw config set --batch-file ./config-set.batch.json --dry-run"),
+].join("\n");
 
-function isIndexSegment(raw: string): boolean {
-  return /^[0-9]+$/.test(raw);
-}
+const CONFIG_PATCH_DESCRIPTION = [
+  "Patch config from a JSON5 object in one validated write.",
+  "Objects merge recursively, arrays/scalars replace, and null deletes a path.",
+  "Examples:",
+  formatCliCommand("openclaw config patch --file ./openclaw.patch.json5 --dry-run"),
+  formatCliCommand("openclaw config patch --stdin"),
+].join("\n");
 
-function parsePath(raw: string): PathSegment[] {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    return [];
-  }
-  const parts: string[] = [];
-  let current = "";
-  let i = 0;
-  while (i < trimmed.length) {
-    const ch = trimmed[i];
-    if (ch === "\\") {
-      const next = trimmed[i + 1];
-      if (next) {
-        current += next;
-      }
-      i += 2;
-      continue;
-    }
-    if (ch === ".") {
-      if (current) {
-        parts.push(current);
-      }
-      current = "";
-      i += 1;
-      continue;
-    }
-    if (ch === "[") {
-      if (current) {
-        parts.push(current);
-      }
-      current = "";
-      const close = trimmed.indexOf("]", i);
-      if (close === -1) {
-        throw new Error(`Invalid path (missing "]"): ${raw}`);
-      }
-      const inside = trimmed.slice(i + 1, close).trim();
-      if (!inside) {
-        throw new Error(`Invalid path (empty "[]"): ${raw}`);
-      }
-      parts.push(inside);
-      i = close + 1;
-      continue;
-    }
-    current += ch;
-    i += 1;
-  }
-  if (current) {
-    parts.push(current);
-  }
-  return parts.map((part) => part.trim()).filter(Boolean);
-}
-
-function parseValue(raw: string, opts: ConfigSetParseOpts): unknown {
-  const trimmed = raw.trim();
-  if (opts.strictJson) {
-    try {
-      return JSON5.parse(trimmed);
-    } catch (err) {
-      throw new Error(`Failed to parse JSON5 value: ${String(err)}`, { cause: err });
-    }
-  }
-
+export async function runConfigSet(opts: {
+  path?: string;
+  value?: string;
+  cliOptions: ConfigSetOptions;
+  runtime?: RuntimeEnv;
+}) {
+  const runtime = opts.runtime ?? defaultRuntime;
   try {
-    return JSON5.parse(trimmed);
-  } catch {
-    return raw;
+    const isBatchMode = hasBatchMode(opts.cliOptions);
+    const modeResolution = resolveConfigSetMode({
+      hasBatchMode: isBatchMode,
+      hasRefBuilderOptions: hasRefBuilderOptions(opts.cliOptions),
+      hasProviderBuilderOptions: hasProviderBuilderOptions(opts.cliOptions),
+      strictJson: Boolean(opts.cliOptions.strictJson || opts.cliOptions.json),
+    });
+    if (!modeResolution.ok) {
+      throw modeError(modeResolution.error);
+    }
+    if (opts.cliOptions.allowExec && !opts.cliOptions.dryRun) {
+      throw modeError("--allow-exec requires --dry-run.");
+    }
+    if (opts.cliOptions.merge && opts.cliOptions.replace) {
+      throw modeError("choose either --merge or --replace, not both.");
+    }
+
+    const batchEntries = parseBatchSource(opts.cliOptions);
+    if (batchEntries && (opts.path !== undefined || opts.value !== undefined)) {
+      throw modeError("batch mode does not accept <path> or <value> arguments.");
+    }
+    await runConfigOperations({
+      runtime,
+      operations: buildConfigSetOperations({
+        path: opts.path,
+        value: opts.value,
+        opts: opts.cliOptions,
+        batchEntries: batchEntries ?? null,
+      }),
+      options: opts.cliOptions,
+      successMode: "set",
+    });
+  } catch (err) {
+    handleConfigMutationError({ err, runtime, options: opts.cliOptions });
   }
 }
 
-function hasOwnPathKey(value: Record<string, unknown>, key: string): boolean {
-  return Object.prototype.hasOwnProperty.call(value, key);
-}
-
-function formatDoctorHint(message: string): string {
-  return `Run \`${formatCliCommand("openclaw doctor")}\` ${message}`;
-}
-
-function validatePathSegments(path: PathSegment[]): void {
-  for (const segment of path) {
-    if (!isIndexSegment(segment) && isBlockedObjectKey(segment)) {
-      throw new Error(`Invalid path segment: ${segment}`);
+export async function runConfigPatch(opts: {
+  cliOptions: ConfigPatchOptions;
+  runtime?: RuntimeEnv;
+}) {
+  const runtime = opts.runtime ?? defaultRuntime;
+  try {
+    if (opts.cliOptions.allowExec && !opts.cliOptions.dryRun) {
+      throw configPatchModeError("--allow-exec requires --dry-run.");
     }
-  }
-}
-
-function getAtPath(root: unknown, path: PathSegment[]): { found: boolean; value?: unknown } {
-  let current: unknown = root;
-  for (const segment of path) {
-    if (!current || typeof current !== "object") {
-      return { found: false };
+    if (opts.cliOptions.json && !opts.cliOptions.dryRun) {
+      throw configPatchModeError("--json requires --dry-run.");
     }
-    if (Array.isArray(current)) {
-      if (!isIndexSegment(segment)) {
-        return { found: false };
-      }
-      const index = Number.parseInt(segment, 10);
-      if (!Number.isFinite(index) || index < 0 || index >= current.length) {
-        return { found: false };
-      }
-      current = current[index];
-      continue;
-    }
-    const record = current as Record<string, unknown>;
-    if (!hasOwnPathKey(record, segment)) {
-      return { found: false };
-    }
-    current = record[segment];
+    await runConfigOperations({
+      runtime,
+      operations: await readConfigPatchOperations(opts.cliOptions),
+      options: opts.cliOptions,
+      successMode: "patch",
+    });
+  } catch (err) {
+    handleConfigMutationError({ err, runtime, options: opts.cliOptions });
   }
-  return { found: true, value: current };
-}
-
-function setAtPath(root: Record<string, unknown>, path: PathSegment[], value: unknown): void {
-  let current: unknown = root;
-  for (let i = 0; i < path.length - 1; i += 1) {
-    const segment = path[i];
-    const next = path[i + 1];
-    const nextIsIndex = Boolean(next && isIndexSegment(next));
-    if (Array.isArray(current)) {
-      if (!isIndexSegment(segment)) {
-        throw new Error(`Expected numeric index for array segment "${segment}"`);
-      }
-      const index = Number.parseInt(segment, 10);
-      const existing = current[index];
-      if (!existing || typeof existing !== "object") {
-        current[index] = nextIsIndex ? [] : {};
-      }
-      current = current[index];
-      continue;
-    }
-    if (!current || typeof current !== "object") {
-      throw new Error(`Cannot traverse into "${segment}" (not an object)`);
-    }
-    const record = current as Record<string, unknown>;
-    const existing = hasOwnPathKey(record, segment) ? record[segment] : undefined;
-    if (!existing || typeof existing !== "object") {
-      record[segment] = nextIsIndex ? [] : {};
-    }
-    current = record[segment];
-  }
-
-  const last = path[path.length - 1];
-  if (Array.isArray(current)) {
-    if (!isIndexSegment(last)) {
-      throw new Error(`Expected numeric index for array segment "${last}"`);
-    }
-    const index = Number.parseInt(last, 10);
-    current[index] = value;
-    return;
-  }
-  if (!current || typeof current !== "object") {
-    throw new Error(`Cannot set "${last}" (parent is not an object)`);
-  }
-  (current as Record<string, unknown>)[last] = value;
-}
-
-function unsetAtPath(root: Record<string, unknown>, path: PathSegment[]): boolean {
-  let current: unknown = root;
-  for (let i = 0; i < path.length - 1; i += 1) {
-    const segment = path[i];
-    if (!current || typeof current !== "object") {
-      return false;
-    }
-    if (Array.isArray(current)) {
-      if (!isIndexSegment(segment)) {
-        return false;
-      }
-      const index = Number.parseInt(segment, 10);
-      if (!Number.isFinite(index) || index < 0 || index >= current.length) {
-        return false;
-      }
-      current = current[index];
-      continue;
-    }
-    const record = current as Record<string, unknown>;
-    if (!hasOwnPathKey(record, segment)) {
-      return false;
-    }
-    current = record[segment];
-  }
-
-  const last = path[path.length - 1];
-  if (Array.isArray(current)) {
-    if (!isIndexSegment(last)) {
-      return false;
-    }
-    const index = Number.parseInt(last, 10);
-    if (!Number.isFinite(index) || index < 0 || index >= current.length) {
-      return false;
-    }
-    current.splice(index, 1);
-    return true;
-  }
-  if (!current || typeof current !== "object") {
-    return false;
-  }
-  const record = current as Record<string, unknown>;
-  if (!hasOwnPathKey(record, last)) {
-    return false;
-  }
-  delete record[last];
-  return true;
-}
-
-async function loadValidConfig(runtime: RuntimeEnv = defaultRuntime) {
-  const snapshot = await readConfigFileSnapshot();
-  if (snapshot.valid) {
-    return snapshot;
-  }
-  runtime.error(`Config invalid at ${shortenHomePath(snapshot.path)}.`);
-  for (const line of formatConfigIssueLines(snapshot.issues, "-", { normalizeRoot: true })) {
-    runtime.error(line);
-  }
-  runtime.error(formatDoctorHint("to repair, then retry."));
-  runtime.exit(1);
-  return snapshot;
-}
-
-function parseRequiredPath(path: string): PathSegment[] {
-  const parsedPath = parsePath(path);
-  if (parsedPath.length === 0) {
-    throw new Error("Path is empty.");
-  }
-  validatePathSegments(parsedPath);
-  return parsedPath;
-}
-
-function pathEquals(path: PathSegment[], expected: PathSegment[]): boolean {
-  return (
-    path.length === expected.length && path.every((segment, index) => segment === expected[index])
-  );
-}
-
-function ensureValidOllamaProviderForApiKeySet(
-  root: Record<string, unknown>,
-  path: PathSegment[],
-): void {
-  if (!pathEquals(path, OLLAMA_API_KEY_PATH)) {
-    return;
-  }
-  const existing = getAtPath(root, OLLAMA_PROVIDER_PATH);
-  if (existing.found) {
-    return;
-  }
-  setAtPath(root, OLLAMA_PROVIDER_PATH, {
-    baseUrl: OLLAMA_DEFAULT_BASE_URL,
-    api: "ollama",
-    models: [],
-  });
 }
 
 export async function runConfigGet(opts: { path: string; json?: boolean; runtime?: RuntimeEnv }) {
   const runtime = opts.runtime ?? defaultRuntime;
   try {
-    const parsedPath = parseRequiredPath(opts.path);
+    const parsedPath = parseConfigSetPath(opts.path);
     const snapshot = await loadValidConfig(runtime);
-    const redacted = redactConfigObject(snapshot.config);
-    const res = getAtPath(redacted, parsedPath);
+    const res = getAtPath(redactConfigObject(snapshot.config), parsedPath);
     if (!res.found) {
-      runtime.error(danger(`Config path not found: ${opts.path}`));
+      if (opts.json) {
+        writeRuntimeJson(runtime, { error: `Config path not found: ${opts.path}` });
+        runtime.exit(1);
+        return;
+      }
+      runtime.error(
+        danger(
+          `Config path not found: ${opts.path}. Run ${formatCliCommand("openclaw config validate")} to inspect config shape.`,
+        ),
+      );
       runtime.exit(1);
       return;
     }
     if (opts.json) {
-      runtime.log(JSON.stringify(res.value ?? null, null, 2));
-      return;
-    }
-    if (
+      writeRuntimeJson(runtime, res.value ?? null);
+    } else if (
       typeof res.value === "string" ||
       typeof res.value === "number" ||
       typeof res.value === "boolean"
     ) {
-      runtime.log(String(res.value));
-      return;
+      writeRuntimeStdout(runtime, `${String(res.value)}\n`);
+    } else {
+      writeRuntimeJson(runtime, res.value ?? null);
     }
-    runtime.log(JSON.stringify(res.value ?? null, null, 2));
   } catch (err) {
+    if (err instanceof ExitError) {
+      throw err;
+    }
     runtime.error(danger(String(err)));
     runtime.exit(1);
   }
 }
 
-export async function runConfigUnset(opts: { path: string; runtime?: RuntimeEnv }) {
+export async function runConfigUnset(opts: {
+  path: string;
+  cliOptions?: ConfigUnsetOptions;
+  runtime?: RuntimeEnv;
+}) {
   const runtime = opts.runtime ?? defaultRuntime;
+  const cliOptions = opts.cliOptions ?? {};
   try {
-    const parsedPath = parseRequiredPath(opts.path);
+    if (cliOptions.allowExec && !cliOptions.dryRun) {
+      throw new Error("--allow-exec can only be used with --dry-run.");
+    }
+    if (cliOptions.json && !cliOptions.dryRun) {
+      throw new Error("--json can only be used with --dry-run.");
+    }
+    const parsedPath = parseConfigSetPath(opts.path);
+    assertConfigPathIsNotAutoManaged(parsedPath);
     const snapshot = await loadValidConfig(runtime);
-    // Use snapshot.resolved (config after $include and ${ENV} resolution, but BEFORE runtime defaults)
-    // instead of snapshot.config (runtime-merged with defaults).
-    // This prevents runtime defaults from leaking into the written config file (issue #6070)
+    // Mutate resolved config so runtime defaults never leak into the authored file.
     const next = structuredClone(snapshot.resolved) as Record<string, unknown>;
-    const removed = unsetAtPath(next, parsedPath);
-    if (!removed) {
-      runtime.error(danger(`Config path not found: ${opts.path}`));
+    const currentConfig = normalizeConfigMutationModelRefs(
+      structuredClone(snapshot.resolved) as OpenClawConfig,
+    );
+    const unsetResult = unsetAtPath(next, parsedPath);
+    if (!unsetResult.removed) {
+      const runtimeOnly = getAtPath(snapshot.runtimeConfig, parsedPath).found;
+      const missingPathMessage = formatConfigUnsetMissingPathMessage({
+        path: opts.path,
+        runtimeOnly,
+      });
+      if (cliOptions.dryRun && cliOptions.json) {
+        throw new ConfigSetDryRunValidationError({
+          ok: false,
+          operations: 1,
+          configPath: snapshot.path,
+          inputModes: ["unset"],
+          checks: { schema: false, resolvability: false, resolvabilityComplete: false },
+          refsChecked: 0,
+          skippedExecRefs: 0,
+          errors: [
+            {
+              kind: "missing-path",
+              message: runtimeOnly
+                ? missingPathMessage
+                : `Config path not found: ${opts.path}. Nothing was changed.`,
+            },
+          ],
+        });
+      }
+      runtime.error(danger(missingPathMessage));
       runtime.exit(1);
       return;
     }
-    await writeConfigFile(next, { unsetPaths: [parsedPath] });
-    runtime.log(info(`Removed ${opts.path}. Restart the gateway to apply.`));
+    const operation = buildUnsetOperation(parsedPath);
+    if (cliOptions.dryRun) {
+      await runConfigOperations({
+        runtime,
+        operations: [operation],
+        options: cliOptions,
+        successMode: "set",
+      });
+      return;
+    }
+    const nextConfig = normalizeConfigMutationModelRefs(structuredClone(next) as OpenClawConfig);
+    const modelRefCheck = await checkTouchedTextModelRefs({
+      config: nextConfig,
+      previousConfig: currentConfig,
+      touchedPaths: [parsedPath],
+      redactDependencyValues: true,
+    });
+    if (modelRefCheck.errors[0]) {
+      throw new Error(modelRefCheck.errors[0]);
+    }
+    await replaceConfigFile({
+      nextConfig,
+      ...(snapshot.hash !== undefined ? { baseHash: snapshot.hash } : {}),
+      writeOptions:
+        unsetResult.leafContainer === "array"
+          ? { auditOrigin: "cli" }
+          : { auditOrigin: "cli", unsetPaths: [parsedPath] },
+    });
+    const hint = configApplyHintForOperations([operation], currentConfig, nextConfig);
+    runtime.log(info(`Removed ${opts.path}. ${hint}`));
   } catch (err) {
-    runtime.error(danger(String(err)));
-    runtime.exit(1);
+    handleConfigMutationError({ err, runtime, options: cliOptions });
   }
 }
 
-export async function runConfigFile(opts: { runtime?: RuntimeEnv }) {
+async function runConfigFile(opts: { runtime?: RuntimeEnv }) {
   const runtime = opts.runtime ?? defaultRuntime;
   try {
-    const snapshot = await readConfigFileSnapshot();
-    runtime.log(shortenHomePath(snapshot.path));
+    runtime.log(resolveConfigPath());
   } catch (err) {
     runtime.error(danger(String(err)));
     runtime.exit(1);
   }
 }
 
-export async function runConfigValidate(opts: { json?: boolean; runtime?: RuntimeEnv } = {}) {
+async function runConfigSchema(opts: { runtime?: RuntimeEnv } = {}) {
+  const runtime = opts.runtime ?? defaultRuntime;
+  try {
+    const schema = structuredClone((await readBestEffortRuntimeConfigSchema()).schema) as {
+      properties?: Record<string, unknown>;
+    };
+    schema.properties = { $schema: { type: "string" }, ...schema.properties };
+    writeRuntimeJson(runtime, schema);
+  } catch (err) {
+    runtime.error(danger(`Config schema error: ${String(err)}`));
+    runtime.exit(1);
+  }
+}
+
+async function runConfigValidate(opts: { json?: boolean; runtime?: RuntimeEnv } = {}) {
   const runtime = opts.runtime ?? defaultRuntime;
   let outputPath = CONFIG_PATH ?? "openclaw.json";
-
   try {
     const snapshot = await readConfigFileSnapshot();
     outputPath = snapshot.path;
     const shortPath = shortenHomePath(outputPath);
-
     if (!snapshot.exists) {
       if (opts.json) {
-        runtime.log(JSON.stringify({ valid: false, path: outputPath, error: "file not found" }));
+        writeRuntimeJson(runtime, { valid: false, path: outputPath, error: "file not found" }, 0);
       } else {
         runtime.error(danger(`Config file not found: ${shortPath}`));
+        runtime.error(
+          `Create one with ${formatCliCommand("openclaw onboard")} or run ${formatCliCommand("openclaw doctor --fix")}.`,
+        );
       }
       runtime.exit(1);
       return;
     }
-
     if (!snapshot.valid) {
       const issues = normalizeConfigIssues(snapshot.issues);
-
       if (opts.json) {
-        runtime.log(JSON.stringify({ valid: false, path: outputPath, issues }, null, 2));
+        writeRuntimeJson(runtime, { valid: false, path: outputPath, issues });
       } else {
-        runtime.error(danger(`Config invalid at ${shortPath}:`));
-        for (const line of formatConfigIssueLines(issues, danger("×"), { normalizeRoot: true })) {
+        const displayIssues = attachConfigIssueDiagnostics(issues, {
+          raw: snapshot.raw,
+          parsed: snapshot.parsed,
+          effective: snapshot.sourceConfig,
+          configPath: snapshot.path,
+          formatPathForDisplay: true,
+          includeReceivedValueHint: true,
+        });
+        runtime.error(danger(`OpenClaw config is invalid: ${shortPath}`));
+        for (const line of formatConfigIssueLines(displayIssues, danger("×"), {
+          normalizeRoot: true,
+        })) {
           runtime.error(`  ${line}`);
         }
         runtime.error("");
-        runtime.error(formatDoctorHint("to repair, or fix the keys above manually."));
+        runtime.error(
+          formatInvalidConfigRepairHint(snapshot, "to repair, or fix the keys above manually."),
+        );
+        runtime.error(`Inspect with ${formatCliCommand("openclaw config validate")}.`);
       }
       runtime.exit(1);
       return;
     }
-
+    const warnings = normalizeConfigIssues(snapshot.warnings);
     if (opts.json) {
-      runtime.log(JSON.stringify({ valid: true, path: outputPath }));
+      writeRuntimeJson(runtime, { valid: true, path: outputPath, warnings }, 0);
     } else {
       runtime.log(success(`Config valid: ${shortPath}`));
+      if (warnings.length > 0) {
+        runtime.log(warn(`${warnings.length} warning(s):`));
+        for (const line of formatConfigIssueLines(warnings, warn("!"), { normalizeRoot: true })) {
+          runtime.log(`  ${line}`);
+        }
+      }
     }
   } catch (err) {
     if (opts.json) {
-      runtime.log(JSON.stringify({ valid: false, path: outputPath, error: String(err) }));
+      writeRuntimeJson(runtime, { valid: false, path: outputPath, error: String(err) }, 0);
     } else {
       runtime.error(danger(`Config validation error: ${String(err)}`));
     }
@@ -392,11 +366,15 @@ export async function runConfigValidate(opts: { json?: boolean; runtime?: Runtim
   }
 }
 
+function collectOption(value: string, previous: string[]): string[] {
+  return [...previous, value];
+}
+
 export function registerConfigCli(program: Command) {
   const cmd = program
     .command("config")
     .description(
-      "Non-interactive config helpers (get/set/unset/file/validate). Run without subcommand for guided setup.",
+      "Non-interactive config helpers (get/set/patch/unset/file/schema/validate). Run without subcommand for guided setup.",
     )
     .addHelpText(
       "after",
@@ -406,13 +384,14 @@ export function registerConfigCli(program: Command) {
     .option(
       "--section <section>",
       "Configuration sections for guided setup (repeatable). Use with no subcommand.",
-      (value: string, previous: string[]) => [...previous, value],
+      collectOption,
       [] as string[],
     )
     .action(async (opts) => {
       const { configureCommandFromSectionsArg } = await import("../commands/configure.js");
       await configureCommandFromSectionsArg(opts.section, defaultRuntime);
     });
+  setCommandJsonMode(cmd, "output", ({ argv }) => isConfigMachineOutput(argv));
 
   cmd
     .command("get")
@@ -423,49 +402,128 @@ export function registerConfigCli(program: Command) {
       await runConfigGet({ path, json: Boolean(opts.json) });
     });
 
-  cmd
-    .command("set")
-    .description("Set a config value by dot path")
-    .argument("<path>", "Config path (dot or bracket notation)")
-    .argument("<value>", "Value (JSON5 or raw string)")
-    .option("--strict-json", "Strict JSON5 parsing (error instead of raw string fallback)", false)
+  setCommandJsonMode(cmd.command("set"), "parse-only", ({ argv }) => isConfigSetJsonParseOnly(argv))
+    .description(CONFIG_SET_DESCRIPTION)
+    .argument("[path]", "Config path (dot or bracket notation)")
+    .argument("[value]", "Value (JSON/JSON5 or raw string)")
+    .option("--strict-json", "Strict JSON parsing (error instead of raw string fallback)", false)
     .option("--json", "Legacy alias for --strict-json", false)
-    .action(async (path: string, value: string, opts) => {
-      try {
-        const parsedPath = parseRequiredPath(path);
-        const parsedValue = parseValue(value, {
-          strictJson: Boolean(opts.strictJson || opts.json),
-        });
-        const snapshot = await loadValidConfig();
-        // Use snapshot.resolved (config after $include and ${ENV} resolution, but BEFORE runtime defaults)
-        // instead of snapshot.config (runtime-merged with defaults).
-        // This prevents runtime defaults from leaking into the written config file (issue #6070)
-        const next = structuredClone(snapshot.resolved) as Record<string, unknown>;
-        ensureValidOllamaProviderForApiKeySet(next, parsedPath);
-        setAtPath(next, parsedPath, parsedValue);
-        await writeConfigFile(next);
-        defaultRuntime.log(info(`Updated ${path}. Restart the gateway to apply.`));
-      } catch (err) {
-        defaultRuntime.error(danger(String(err)));
-        defaultRuntime.exit(1);
-      }
+    .option(
+      "--dry-run",
+      "Validate changes without writing openclaw.json (checks run in builder/json/batch modes; exec SecretRefs are skipped unless --allow-exec is set)",
+      false,
+    )
+    .option(
+      "--allow-exec",
+      "Dry-run only: allow exec SecretRef resolvability checks (may execute provider commands)",
+      false,
+    )
+    .option("--merge", "Merge object/map values instead of replacing the target path", false)
+    .option(
+      "--replace",
+      "Allow full replacement of protected map/list paths such as agents.defaults.models",
+      false,
+    )
+    .option("--ref-provider <alias>", "SecretRef builder: provider alias")
+    .option("--ref-source <source>", "SecretRef builder: source (env|file|exec)")
+    .option("--ref-id <id>", "SecretRef builder: ref id")
+    .option("--provider-source <source>", "Provider builder: source (env|file|exec)")
+    .option(
+      "--provider-allowlist <envVar>",
+      "Provider builder (env): allowlist entry (repeatable)",
+      collectOption,
+      [] as string[],
+    )
+    .option("--provider-path <path>", "Provider builder (file): path")
+    .option("--provider-mode <mode>", "Provider builder (file): mode (singleValue|json)")
+    .option("--provider-timeout-ms <ms>", "Provider builder (file|exec): timeout ms")
+    .option("--provider-max-bytes <bytes>", "Provider builder (file): max bytes")
+    .option("--provider-command <path>", "Provider builder (exec): absolute command path")
+    .option(
+      "--provider-arg <arg>",
+      "Provider builder (exec): command arg (repeatable)",
+      collectOption,
+      [] as string[],
+    )
+    .option("--provider-no-output-timeout-ms <ms>", "Provider builder (exec): no-output timeout ms")
+    .option("--provider-max-output-bytes <bytes>", "Provider builder (exec): max output bytes")
+    .option("--provider-json-only", "Provider builder (exec): require JSON output", false)
+    .option(
+      "--provider-env <key=value>",
+      "Provider builder (exec): env assignment (repeatable)",
+      collectOption,
+      [] as string[],
+    )
+    .option(
+      "--provider-pass-env <envVar>",
+      "Provider builder (exec): pass host env var (repeatable)",
+      collectOption,
+      [] as string[],
+    )
+    .option(
+      "--provider-trusted-dir <path>",
+      "Provider builder (exec): trusted directory (repeatable)",
+      collectOption,
+      [] as string[],
+    )
+    .option(
+      "--provider-allow-insecure-path",
+      "Provider builder (file|exec): bypass strict path permission checks",
+      false,
+    )
+    .option(
+      "--provider-allow-symlink-command",
+      "Provider builder (exec): allow command symlink path",
+      false,
+    )
+    .option("--batch-json <json>", "Batch mode: JSON array of set operations")
+    .option("--batch-file <path>", "Batch mode: read JSON array of set operations from file")
+    .action(async (path: string | undefined, value: string | undefined, opts: ConfigSetOptions) => {
+      await runConfigSet({ path, value, cliOptions: opts });
+    });
+
+  cmd
+    .command("patch")
+    .description(CONFIG_PATCH_DESCRIPTION)
+    .option("--file <path>", "Read a JSON5 config patch object from file")
+    .option("--stdin", "Read a JSON5 config patch object from stdin", false)
+    .option(
+      "--dry-run",
+      "Validate changes without writing openclaw.json (checks schema and SecretRef resolvability; exec SecretRefs are skipped unless --allow-exec is set)",
+      false,
+    )
+    .option(
+      "--allow-exec",
+      "Dry-run only: allow exec SecretRef resolvability checks (may execute provider commands)",
+      false,
+    )
+    .option("--json", "Output dry-run result as JSON", false)
+    .option(
+      "--replace-path <path>",
+      "Replace the object or array at this dot/bracket path instead of recursively applying it (repeatable)",
+      collectOption,
+      [] as string[],
+    )
+    .action(async (opts: ConfigPatchOptions) => {
+      await runConfigPatch({ cliOptions: opts });
     });
 
   cmd
     .command("unset")
     .description("Remove a config value by dot path")
     .argument("<path>", "Config path (dot or bracket notation)")
-    .action(async (path: string) => {
-      await runConfigUnset({ path });
+    .option("--dry-run", "validate the removal without writing the config file")
+    .option("--allow-exec", "allow exec SecretRef providers during --dry-run")
+    .option("--json", "print dry-run result as JSON")
+    .action(async (path: string, options: ConfigUnsetOptions) => {
+      await runConfigUnset({ path, cliOptions: options });
     });
 
+  cmd.command("file").description("Print the active config file path").action(runConfigFile);
   cmd
-    .command("file")
-    .description("Print the active config file path")
-    .action(async () => {
-      await runConfigFile({});
-    });
-
+    .command("schema")
+    .description("Print the JSON schema for openclaw.json")
+    .action(runConfigSchema);
   cmd
     .command("validate")
     .description("Validate the current config against the schema without starting the gateway")
