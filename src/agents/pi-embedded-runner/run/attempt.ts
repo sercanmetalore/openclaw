@@ -64,6 +64,7 @@ import { createBundleMcpToolRuntime } from "../../pi-bundle-mcp-tools.js";
 import {
   downgradeOpenAIFunctionCallReasoningPairs,
   isCloudCodeAssistFormatError,
+  normalizeOpenAIResponsesToolCallIds,
   resolveBootstrapMaxChars,
   resolveBootstrapPromptTruncationWarningMode,
   resolveBootstrapTotalMaxChars,
@@ -2040,7 +2041,9 @@ export async function runEmbeddedAttempt(
           if (!Array.isArray(messages)) {
             return inner(model, context, options);
           }
-          const sanitized = downgradeOpenAIFunctionCallReasoningPairs(messages as AgentMessage[]);
+          const sanitized = normalizeOpenAIResponsesToolCallIds(
+            downgradeOpenAIFunctionCallReasoningPairs(messages as AgentMessage[]),
+          );
           if (sanitized === messages) {
             return inner(model, context, options);
           }

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { AgentMessage } from "@mariozechner/pi-agent-core";
 
 type OpenAIThinkingBlock = {
@@ -80,6 +81,188 @@ function splitOpenAIFunctionCallPairing(id: string): {
 
 function isOpenAIToolCallType(type: unknown): boolean {
   return type === "toolCall" || type === "toolUse" || type === "functionCall";
+}
+
+const OPENAI_RESPONSES_ID_MAX_LENGTH = 64;
+const OPENAI_RESPONSES_CALL_ID_RE = /^call_[A-Za-z0-9_-]{1,59}$/;
+const OPENAI_RESPONSES_FUNCTION_CALL_ITEM_ID_RE = /^fc_[A-Za-z0-9_-]{1,61}$/;
+
+function shortOpenAIResponsesIdHash(id: string): string {
+  return createHash("sha256").update(id).digest("hex").slice(0, 10);
+}
+
+function sanitizeOpenAIResponsesIdTail(value: string): string {
+  return value.replace(/[^A-Za-z0-9_-]/g, "_").replace(/^_+|_+$/g, "");
+}
+
+function normalizeOpenAIResponsesIdPart(params: {
+  value: string;
+  prefix: "call_" | "fc_";
+  isValid: (value: string) => boolean;
+}): string {
+  const trimmed = params.value.trim();
+  if (params.isValid(trimmed)) {
+    return trimmed;
+  }
+
+  const rawTail = trimmed.startsWith(params.prefix) ? trimmed.slice(params.prefix.length) : trimmed;
+  const hash = shortOpenAIResponsesIdHash(trimmed || params.prefix);
+  const maxTailLength = OPENAI_RESPONSES_ID_MAX_LENGTH - params.prefix.length;
+  const hashSuffix = `_${hash}`;
+  const safeTail = sanitizeOpenAIResponsesIdTail(rawTail);
+  const clippedBase = safeTail.slice(0, Math.max(1, maxTailLength - hashSuffix.length));
+  const tail = `${clippedBase || "id"}${hashSuffix}`.slice(0, maxTailLength);
+  return `${params.prefix}${tail}`;
+}
+
+function normalizeOpenAIResponsesFunctionCallId(id: string): string {
+  const { callId, itemId } = splitOpenAIFunctionCallPairing(id);
+  const normalizedCallId = normalizeOpenAIResponsesIdPart({
+    // Hash the full pairing so repeated native ids sharing a `callId` (e.g.
+    // `functions.<tool>:<index>` reused across turns) don't collide into the
+    // same `call_*` id and break Responses replay.
+    value: itemId ? `${callId}|${itemId}` : callId,
+    prefix: "call_",
+    isValid: (value) => OPENAI_RESPONSES_CALL_ID_RE.test(value),
+  });
+
+  if (!itemId) {
+    return normalizedCallId;
+  }
+
+  const normalizedItemId = normalizeOpenAIResponsesIdPart({
+    value: itemId,
+    prefix: "fc_",
+    isValid: (value) => OPENAI_RESPONSES_FUNCTION_CALL_ITEM_ID_RE.test(value),
+  });
+  return `${normalizedCallId}|${normalizedItemId}`;
+}
+
+function shouldNormalizeOpenAIResponsesToolCallId(id: string): boolean {
+  const pairing = splitOpenAIFunctionCallPairing(id);
+  if (!OPENAI_RESPONSES_CALL_ID_RE.test(pairing.callId)) {
+    return true;
+  }
+  if (pairing.itemId === undefined) {
+    return false;
+  }
+  return !OPENAI_RESPONSES_FUNCTION_CALL_ITEM_ID_RE.test(pairing.itemId);
+}
+
+function createOpenAIResponsesToolCallIdResolver(): (id: string) => string {
+  const rewrittenByOriginalId = new Map<string, string>();
+
+  return (id) => {
+    const rewritten = rewrittenByOriginalId.get(id);
+    if (rewritten) {
+      return rewritten;
+    }
+    if (!shouldNormalizeOpenAIResponsesToolCallId(id)) {
+      return id;
+    }
+    const normalized = normalizeOpenAIResponsesFunctionCallId(id);
+    rewrittenByOriginalId.set(id, normalized);
+    return normalized;
+  };
+}
+
+/**
+ * OpenAI Responses rejects replayed `function_call.call_id`,
+ * `function_call.id`, and matching `function_call_output.call_id` values
+ * that exceed its 64-char `call_*` / `fc_*` shape. pi-ai skips its own
+ * normalizer for same-model replay, then splits persisted `call_id|fc_id`
+ * pairs directly into the provider payload, so OpenClaw must normalize here.
+ *
+ * This guards the general case (any malformed/oversized id, e.g. an
+ * encrypted-reasoning blob accidentally used as an id tail); it runs
+ * alongside `downgradeOpenAIFunctionCallReasoningPairs`, which handles the
+ * narrower missing-reasoning-pairing case.
+ */
+export function normalizeOpenAIResponsesToolCallIds(messages: AgentMessage[]): AgentMessage[] {
+  let changed = false;
+  const resolveId = createOpenAIResponsesToolCallIdResolver();
+  const rewrittenMessages: AgentMessage[] = [];
+
+  for (const msg of messages) {
+    if (!msg || typeof msg !== "object") {
+      rewrittenMessages.push(msg);
+      continue;
+    }
+
+    const role = (msg as { role?: unknown }).role;
+    if (role === "assistant") {
+      const assistantMsg = msg as Extract<AgentMessage, { role: "assistant" }>;
+      if (!Array.isArray(assistantMsg.content)) {
+        rewrittenMessages.push(msg);
+        continue;
+      }
+
+      let assistantChanged = false;
+      const nextContent = assistantMsg.content.map((block) => {
+        if (!block || typeof block !== "object") {
+          return block;
+        }
+        const toolCallBlock = block as OpenAIToolCallBlock;
+        if (!isOpenAIToolCallType(toolCallBlock.type) || typeof toolCallBlock.id !== "string") {
+          return block;
+        }
+
+        const nextId = resolveId(toolCallBlock.id);
+        if (nextId === toolCallBlock.id) {
+          return block;
+        }
+        assistantChanged = true;
+        return {
+          ...(block as unknown as Record<string, unknown>),
+          id: nextId,
+        } as typeof block;
+      });
+
+      if (!assistantChanged) {
+        rewrittenMessages.push(msg);
+        continue;
+      }
+      changed = true;
+      rewrittenMessages.push({ ...assistantMsg, content: nextContent } as AgentMessage);
+      continue;
+    }
+
+    if (role === "toolResult") {
+      const toolResult = msg as Extract<AgentMessage, { role: "toolResult" }> & {
+        toolUseId?: unknown;
+      };
+      let toolResultChanged = false;
+      const updates: Record<string, string> = {};
+
+      if (typeof toolResult.toolCallId === "string") {
+        const nextToolCallId = resolveId(toolResult.toolCallId);
+        if (nextToolCallId !== toolResult.toolCallId) {
+          updates.toolCallId = nextToolCallId;
+          toolResultChanged = true;
+        }
+      }
+
+      if (typeof toolResult.toolUseId === "string") {
+        const nextToolUseId = resolveId(toolResult.toolUseId);
+        if (nextToolUseId !== toolResult.toolUseId) {
+          updates.toolUseId = nextToolUseId;
+          toolResultChanged = true;
+        }
+      }
+
+      if (!toolResultChanged) {
+        rewrittenMessages.push(msg);
+        continue;
+      }
+      changed = true;
+      rewrittenMessages.push({ ...toolResult, ...updates } as AgentMessage);
+      continue;
+    }
+
+    rewrittenMessages.push(msg);
+  }
+
+  return changed ? rewrittenMessages : messages;
 }
 
 /**
